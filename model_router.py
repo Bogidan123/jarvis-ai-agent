@@ -41,12 +41,27 @@ from typing import Any, Callable
 
 
 HTTP_TIMEOUT = float(os.getenv("JARVIS_HTTP_TIMEOUT", "60"))
-OLLAMA_TIMEOUT = float(os.getenv("JARVIS_OLLAMA_TIMEOUT", "120"))
+OLLAMA_TIMEOUT = float(os.getenv("JARVIS_OLLAMA_WARMUP_TIMEOUT", "120"))
 RETRY_DELAY = float(os.getenv("JARVIS_RETRY_DELAY", "3"))
 # Повторюємо лише те, що може пройти за секунди. Квоту (429 RESOURCE_EXHAUSTED)
 # не ретраїмо: вона відновлюється за хвилину, а не за 3 секунди.
 RETRYABLE = ("500", "502", "503", "504", "UNAVAILABLE", "OVERLOADED", "ECONNRESET")
-QUOTA = ("429", "RESOURCE_EXHAUSTED", "RATE_LIMIT")
+QUOTA = ("429", "RESOURCE_EXHAUSTED", "RATE_LIMIT", "КВОТА ВИЧЕРПАНА", "QUOTA EXCEEDED")
+# Пауза після помилки квоти Gemini: наступні запити одразу йдуть у Ollama,
+# не витрачаючи час на завідомо провальний запит до хмари.
+GEMINI_COOLDOWN = float(os.getenv("JARVIS_GEMINI_COOLDOWN", "300"))
+# Локальні бекенди (Ollama / OmniRoute) тримають модель у пам'яті — це
+# економить секунди на кожному запиті.
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+
+# Бекенди, яким має сенс віддавати СКОРОЧЕНИЙ системний промпт:
+# локальна модель на RTX 3050 не встигає обробити повний «епос» промпту.
+LOCAL_BACKENDS = ("ollama", "omniroute")
+
+
+def gemini_cooldown_remaining() -> float:
+    """Скільки секунд лишилось до кінця паузи Gemini (0 — паузи немає)."""
+    return max(0.0, _gemini_cooldown_until - time.time())
 
 # Запасні моделі Gemini з надійним JSON-виводом (протокол дій J.A.R.V.I.S.).
 # Основна модель з .env може виявитися неактуальною (404 / NOT_FOUND) —
@@ -334,9 +349,18 @@ class ModelRouter:
 
         Якщо модель недоступна (404 / NOT_FOUND) — береться наступна зі списку,
         а не кидається ClientError назовні. Решта помилок ідуть далі як є.
+
+        Помилка квоти (429 / RESOURCE_EXHAUSTED) ставить cooldown на 5 хвилин:
+        наступні запити миттєво йдуть в локальний Ollama, не витрачаючи час
+        на завідомо провальний запит до хмари.
         """
         if self.gemini_client is None:
             raise BackendUnavailable("Gemini: клієнт не ініціалізовано (немає ключа).")
+        left = gemini_cooldown_remaining()
+        if left > 0:
+            raise BackendUnavailable(
+                f"Gemini: RESOURCE_EXHAUSTED (квота вичерпана) — пауза {left:.0f} с, йду до локальної моделі."
+            )
         candidates = [model] if model else self.gemini_models
         last: Exception | None = None
         for name in candidates:
@@ -346,6 +370,16 @@ class ModelRouter:
                 )
             except Exception as exc:
                 last = exc
+                if _is_quota(exc):
+                    self._gemini_cooldown_until = time.time() + GEMINI_COOLDOWN
+                    self._log(
+                        "СИСТЕМА",
+                        f"⚠ Gemini: квота вичерпана ({type(exc).__name__}) — пауза {GEMINI_COOLDOWN:.0f} с, "
+                        "наступні запити підуть у локальний Ollama.",
+                    )
+                    raise BackendUnavailable(
+                        f"Gemini: RESOURCE_EXHAUSTED (квота вичерпана): {exc}"
+                    ) from exc
                 if _is_model_missing(exc):
                     self._log("СИСТЕМА", f"⚠ Модель {name} недоступна ({type(exc).__name__}) — пробую наступну.")
                     continue

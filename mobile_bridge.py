@@ -28,8 +28,12 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
+import secrets
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional
@@ -40,6 +44,10 @@ DEFAULT_PORT = 8765
 
 # Ліміт на тіло запиту (голосовий кліп або фото з камери).
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
+
+# Захист від брутфорсу: скільки невдалих спроб з однієї IP → блокування.
+MAX_AUTH_FAILURES = 5
+AUTH_BLOCK_SECONDS = 300
 
 
 # --------------------------------------------------------------------------- #
@@ -91,11 +99,24 @@ _INDEX_HTML = """<!doctype html>
     display: inline-block; padding: 3px 9px; border-radius: 999px;
     background: #17263f; color: #7f92b5; font-size: 12px; margin-bottom: 10px;
   }
+  #auth-card { border-color: #7a2330; }
+  #auth-card .sub { color: #d8a0a8; margin: 6px 0 10px; }
+  input[type="password"] {
+    width: 100%; padding: 12px 10px; border-radius: 12px; margin-bottom: 10px;
+    background: #0e1626; color: #dbe7ff; border: 1px solid #2d3c5c; font: inherit;
+  }
 </style>
 </head>
 <body>
 <h1>J.A.R.V.I.S.</h1>
 <div class="sub">Мобільний пульт &middot; локальна мережа</div>
+
+<div class="card" id="auth-card" style="display:none">
+  <b>🔐 Автентифікація</b>
+  <div class="sub">Введи PIN/токен доступу, який показав Джарвіс у HUD.</div>
+  <input type="password" id="token-input" placeholder="Токен доступу" autocomplete="off">
+  <div class="row"><button id="btn-token">Підключити</button></div>
+</div>
 
 <div class="card">
   <span class="pill" id="status">підключення…</span>
@@ -136,18 +157,75 @@ const logEl = $("log");
 function log(msg) {
   logEl.textContent = new Date().toLocaleTimeString() + "  " + msg + "\\n" + logEl.textContent;
 }
+
+// --- токен: з URL (?token=...) -> localStorage, далі завжди в заголовку ---
+const TOKEN_KEY = "jarvis_bridge_token";
+let TOKEN = "";
+
+(function initToken() {
+  const params = new URLSearchParams(window.location.search);
+  const fromUrl = params.get("token");
+  if (fromUrl) {
+    try { localStorage.setItem(TOKEN_KEY, fromUrl); } catch (e) {}
+    // Прибираємо токен з адресного рядка, щоб він не потрапляв у логи/історію.
+    params.delete("token");
+    const q = params.toString();
+    history.replaceState(null, document.title,
+      window.location.pathname + (q ? "?" + q : "") + window.location.hash);
+  }
+  try { TOKEN = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { TOKEN = ""; }
+  if (!TOKEN) showAuth();
+})();
+
+function showAuth() {
+  $("auth-card").style.display = "block";
+  $("token-input").focus();
+}
+
+function setToken(tok) {
+  TOKEN = (tok || "").trim();
+  if (!TOKEN) return false;
+  try { localStorage.setItem(TOKEN_KEY, TOKEN); } catch (e) {}
+  $("auth-card").style.display = "none";
+  $("token-input").value = "";
+  return true;
+}
+
+$("btn-token").onclick = () => {
+  if (setToken($("token-input").value)) {
+    log("✓ токен збережено");
+    pull();
+  } else {
+    log("✗ порожній токен");
+  }
+};
+$("token-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("btn-token").click();
+});
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (TOKEN) h["X-Jarvis-Token"] = TOKEN;
+  return h;
+}
+
 async function api(path, body, isBinary) {
   const opt = { method: "POST" };
-  if (isBinary) { opt.body = body; opt.headers = { "Content-Type": "application/octet-stream" }; }
-  else { opt.body = JSON.stringify(body || {}); opt.headers = { "Content-Type": "application/json" }; }
+  if (isBinary) { opt.body = body; opt.headers = authHeaders({ "Content-Type": "application/octet-stream" }); }
+  else { opt.body = JSON.stringify(body || {}); opt.headers = authHeaders({ "Content-Type": "application/json" }); }
   const r = await fetch(path, opt);
+  if (r.status === 401) { showAuth(); return { ok: false, error: "Потрібен токен доступу" }; }
+  if (r.status === 429) { return { ok: false, error: "Забагато спроб — зачекай 5 хв" }; }
   const t = await r.text();
   try { return JSON.parse(t); } catch { return { ok: false, error: t.slice(0, 200) }; }
 }
 let logCursor = 0;
 async function pull() {
+  if (!TOKEN) { $("status").textContent = "очікує токен"; return; }
   try {
-    const r = await fetch("/api/state?since=" + logCursor);
+    const r = await fetch("/api/state?since=" + logCursor, { headers: authHeaders() });
+    if (r.status === 401) { showAuth(); return; }
+    if (r.status === 429) { $("status").textContent = "заблоковано"; return; }
     const s = await r.json();
     $("status").textContent = s.status || "онлайн";
     if (s.buffer !== undefined && document.activeElement !== $("buffer")) $("buffer").value = s.buffer || "";
@@ -319,6 +397,101 @@ class _Handler(BaseHTTPRequestHandler):
             return b""
         return self.rfile.read(length)
 
+    # --- автентифікація ---
+
+    def _client_ip(self) -> str:
+        try:
+            return str(self.client_address[0])
+        except Exception:
+            return "unknown"
+
+    def _provided_token(self) -> str:
+        """Токен із заголовка X-Jarvis-Token або з query-параметра ?token=."""
+        header = self.headers.get("X-Jarvis-Token") or ""
+        if header.strip():
+            return header.strip()
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query or "")
+        except Exception:
+            return ""
+        values = qs.get("token") or []
+        return str(values[0]).strip() if values else ""
+
+    def _origin_allowed(self) -> bool:
+        """Відкидає запити зі сторонніх Origin (захист від CSRF з вкладок).
+
+        Браузер надсилає Origin для cross-origin запитів; запит із «нашого»
+        ж origin (або без Origin — нативний клієнт) пропускаємо.
+        """
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin or origin == "null":
+            return True
+        try:
+            parsed = urllib.parse.urlparse(origin)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+        except Exception:
+            return False
+        # Порт має збігатися з портом сервера, якщо origin його вказав.
+        if port is not None and port != int(self.bridge.port):
+            return False
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return True
+        # Приватні адреси в локальній мережі (телефон підключається саме так).
+        try:
+            import ipaddress
+            if ipaddress.ip_address(host).is_private or ipaddress.ip_address(host).is_loopback:
+                return True
+        except Exception:
+            pass
+        if host.endswith(".local") or host.endswith(".lan"):
+            return True
+        try:
+            if host == self.bridge._lan_ip().lower():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _authorize(self) -> bool:
+        """Перевіряє токен; повертає False, якщо відповідь уже надіслано.
+
+        Порядок: спершу перевірка блокування брутфорсу, потім порівняння токена
+        через hmac.compare_digest (захист від тайминг-атак).
+        """
+        bridge = self.bridge
+        ip = self._client_ip()
+
+        blocked_for = bridge.auth_block_remaining(ip)
+        if blocked_for > 0:
+            bridge.notify_security(
+                f"⚠ Мобільний місток: {ip} заблоковано на {blocked_for} с. "
+                "(забагато невдалих спроб автентифікації)."
+            )
+            self._json(429, {"ok": False, "error": "Забагато спроб. Зачекай."})
+            return False
+
+        if not self._origin_allowed():
+            bridge.notify_security(
+                f"⚠ Мобільний місток: відхилено запит зі стороннім Origin "
+                f"({self.headers.get('Origin')})."
+            )
+            self._json(403, {"ok": False, "error": "Forbidden"})
+            return False
+
+        provided = self._provided_token()
+        if bridge.check_token(provided):
+            bridge.auth_reset(ip)
+            return True
+
+        bridge.auth_failure(ip)
+        bridge.notify_security(
+            f"⚠ Мобільний місток: невдала автентифікація з {ip} "
+            "(невірний або відсутній токен)."
+        )
+        self._json(401, {"ok": False, "error": "Unauthorized"})
+        return False
+
     def log_message(self, fmt: str, *args: Any) -> None:
         """Тиша в консолі: сервер не сміє засмічувати лог HUD."""
 
@@ -334,6 +507,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(_MANIFEST, ensure_ascii=False).encode("utf-8"),
                        "application/manifest+json")
         elif path == "/api/state":
+            if not self._authorize():
+                return
             qs = urllib.parse.parse_qs(parsed.query or "")
             try:
                 since = int((qs.get("since") or ["0"])[0])
@@ -346,6 +521,21 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
         bridge = self.bridge
+
+        if not path.startswith("/api/"):
+            self._json(404, {"ok": False, "error": "Не знайдено"})
+            return
+
+        # Усі API-ендпоінти закриті токеном (LAN RCE / CSRF-захист).
+        if not self._authorize():
+            # Тіло все одно дочитуємо (обмежено), щоб клієнт отримав коректну
+            # відповідь, а не обрив з'єднання.
+            try:
+                self._read_body()
+            except Exception:
+                pass
+            return
+
         raw = self._read_body()
 
         if path == "/api/command":
@@ -419,11 +609,13 @@ class MobileBridge:
         host: str = "0.0.0.0",
         port: int = DEFAULT_PORT,
         *,
+        token: str | None = None,
         on_text: Callable[[str], Any] | None = None,
         on_voice: Callable[[bytes], Any] | None = None,
         on_image: Callable[[bytes], Any] | None = None,
         on_control: Callable[[str, str], Any] | None = None,
         on_buffer: Callable[[str], Any] | None = None,
+        on_security: Callable[[str], Any] | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -432,6 +624,11 @@ class MobileBridge:
         self.on_image = on_image
         self.on_control = on_control
         self.on_buffer = on_buffer
+        self.on_security = on_security
+
+        # Токен доступу: із змінної оточення або криптостійка генерація.
+        raw_token = token if token is not None else os.getenv("JARVIS_BRIDGE_TOKEN")
+        self.token = (raw_token or "").strip() or secrets.token_urlsafe(16)
 
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -439,6 +636,10 @@ class MobileBridge:
         self._buffer = ""
         self._log: list[str] = []
         self._status = "онлайн"
+
+        # Захист від брутфорсу: ip -> список часів невдалих спроб.
+        self._auth_failures: Dict[str, list[float]] = {}
+        self._auth_blocked_until: Dict[str, float] = {}
 
     # ------------------------------------------------------------------ #
     # Життєвий цикл
@@ -453,6 +654,66 @@ class MobileBridge:
     def lan_url(self) -> str:
         """Адреса для телефона в локальній мережі (за першою не-loopback IP)."""
         return f"http://{self._lan_ip()}:{self.port}/"
+
+    def get_connection_url(self) -> str:
+        """Посилання для підключення з токеном (готове до QR/копіювання)."""
+        host = self._lan_ip()
+        return f"http://{host}:{self.port}/?token={urllib.parse.quote(self.token, safe='')}"
+
+    # ------------------------------------------------------------------ #
+    # Автентифікація та захист від брутфорсу
+    # ------------------------------------------------------------------ #
+
+    def check_token(self, provided: str) -> bool:
+        """Порівнює наданий токен із серверним (constant-time)."""
+        candidate = (provided or "").strip()
+        if not candidate:
+            return False
+        try:
+            return hmac.compare_digest(
+                candidate.encode("utf-8"), self.token.encode("utf-8")
+            )
+        except Exception:
+            return False
+
+    def auth_failure(self, ip: str) -> None:
+        """Реєструє невдалу спробу; після MAX_AUTH_FAILURES блокує IP."""
+        now = time.time()
+        with self._lock:
+            attempts = self._auth_failures.setdefault(ip, [])
+            attempts.append(now)
+            del attempts[:-MAX_AUTH_FAILURES]
+            if len(attempts) >= MAX_AUTH_FAILURES:
+                self._auth_blocked_until[ip] = now + AUTH_BLOCK_SECONDS
+
+    def auth_reset(self, ip: str) -> None:
+        """Успішна автентифікація скидає лічильник невдалих спроб."""
+        with self._lock:
+            self._auth_failures.pop(ip, None)
+            self._auth_blocked_until.pop(ip, None)
+
+    def auth_block_remaining(self, ip: str) -> int:
+        """Скільки секунд залишилось блокування IP (0 — не заблокований)."""
+        now = time.time()
+        with self._lock:
+            until = self._auth_blocked_until.get(ip, 0.0)
+            if until <= now:
+                self._auth_blocked_until.pop(ip, None)
+                self._auth_failures.pop(ip, None)
+                return 0
+            return int(until - now)
+
+    def notify_security(self, message: str) -> None:
+        """Пише попередження про безпеку в HUD (і в журнал PWA)."""
+        try:
+            self.push_log(message)
+        except Exception:
+            pass
+        if self.on_security is not None:
+            try:
+                self.on_security(message)
+            except Exception:
+                pass
 
     def _lan_ip(self) -> str:
         """Перший не-loopback IPv4 цього комп'ютера (best effort)."""

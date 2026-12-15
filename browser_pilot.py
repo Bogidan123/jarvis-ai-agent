@@ -10,6 +10,8 @@ browser_pilot.py — ізольований модуль точного керу
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes  # потрібен, щоб ctypes.wintypes.RECT() працював у _list_windows()
 import json
 import subprocess
 import time

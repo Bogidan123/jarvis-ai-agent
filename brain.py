@@ -161,12 +161,16 @@ def _set_status(state: str, text: str) -> None:
 # СТАН САМОГО АГЕНТА (голос / мікрофон)
 # ==========================================
 
-_agent_state: dict[str, bool] = {"voice": True, "mic": True}
+_agent_state: dict[str, bool] = {"voice": True, "mic": True, "sleeping": False}
 _state_dirty = False
 
 
-def set_agent_state(voice: bool | None = None, mic: bool | None = None) -> None:
-    """Оновлює стан власного голосу й мікрофона (викликають інструменти й HUD).
+def set_agent_state(
+    voice: bool | None = None,
+    mic: bool | None = None,
+    sleeping: bool | None = None,
+) -> None:
+    """Оновлює стан власного голосу, мікрофона й сонного режиму.
 
     None означає «не змінювати» — так можна заглушити лише один із каналів.
     """
@@ -178,12 +182,15 @@ def set_agent_state(voice: bool | None = None, mic: bool | None = None) -> None:
     if mic is not None and bool(mic) != _agent_state["mic"]:
         _agent_state["mic"] = bool(mic)
         changed = True
+    if sleeping is not None and bool(sleeping) != _agent_state["sleeping"]:
+        _agent_state["sleeping"] = bool(sleeping)
+        changed = True
     if changed:
         _state_dirty = True
 
 
 def agent_state() -> dict[str, bool]:
-    """Поточний стан голосу й мікрофона агента."""
+    """Поточний стан голосу, мікрофона й сонного режиму агента."""
     return dict(_agent_state)
 
 
@@ -191,6 +198,13 @@ def _agent_state_block() -> str:
     """Блок про власний стан для системного промпту (лише коли стан змінено)."""
     voice_on = _agent_state["voice"]
     mic_on = _agent_state["mic"]
+    sleeping = _agent_state.get("sleeping", False)
+    if sleeping:
+        return (
+            "\n\nСТАН ТВОГО САМОГО АГЕНТА (дуже важливо):\n"
+            "- СОН: ти спиш. HUD згорнуто, фонова активність на паузі. "
+            "Ти маєш реагувати ЛИШЕ на тригер пробудження."
+        )
     if voice_on and mic_on:
         return ""
     rows = [
@@ -199,6 +213,63 @@ def _agent_state_block() -> str:
         if not mic_on else "- МІКРОФОН: увімкнено.",
     ]
     return "\n\nСТАН ТВОГО САМОГО АГЕНТА (дуже важливо):\n" + "\n".join(rows)
+
+
+# ==========================================
+# СОННИЙ РЕЖИМ (hooks до HUD) та тригери пробудження
+# ==========================================
+
+# Фрази, якими користувач будить Джарвіса, поки той спить.
+WAKE_TRIGGERS = (
+    "джарвіс прокинься",
+    "джарвіс прокидайся",
+    "прокидайся",
+    "прокинутися",
+    "підйом",
+    "jarvis wake up",
+    "wake up jarvis",
+)
+
+_sleep_enter_hook: Callable[..., Any] | None = None
+_sleep_wake_hook: Callable[[], Any] | None = None
+
+
+def set_sleep_hooks(
+    enter: Callable[..., Any] | None = None,
+    wake: Callable[[], Any] | None = None,
+) -> None:
+    """Підключає HUD-обробники сну (викликає windows_agent під час старту)."""
+    global _sleep_enter_hook, _sleep_wake_hook
+    _sleep_enter_hook = enter
+    _sleep_wake_hook = wake
+
+
+def enter_sleep_mode(minutes: int = 0) -> dict[str, Any]:
+    """Переводить Джарвіса в сонний режим: HUD ховається, фонова активність на паузі.
+
+    Використовуй на «йди спати», «сонний режим», «згорнись», «відпочинь».
+
+    Args:
+        minutes: На скільки хвилин заснути. 0 — нехай спить, доки розбудить голосом або кліком.
+    """
+    if _sleep_enter_hook is None:
+        return {"status": "error", "error": "HUD не запущено."}
+    try:
+        result = _sleep_enter_hook(int(minutes or 0))
+    except Exception as exc:
+        return {"status": "error", "error": str(exc)}
+    return result if isinstance(result, dict) else {"status": "ok"}
+
+
+def wake_up() -> dict[str, Any]:
+    """Будить Джарвіса: розгортає HUD і повертає активний режим."""
+    if _sleep_wake_hook is None:
+        return {"status": "error", "error": "HUD не запущено."}
+    try:
+        result = _sleep_wake_hook()
+    except Exception as exc:
+        return {"status": "error", "error": str(exc)}
+    return result if isinstance(result, dict) else {"status": "ok"}
 
 
 # ==========================================
@@ -649,6 +720,14 @@ EXISTENCE-FIRST (обов'язково):
 - Після 'voice' або 'all' відповідай ТІЛЬКИ текстом (озвучення вимкнено).
 - `shutdown_jarvis()` — коректно завершити програму: прощається й закриває HUD («виключись», «закрийся», «гудбай», «до побачення»).
 
+Сонний режим:
+- `enter_sleep_mode(minutes)` — заснути: HUD ховається з екрану, фонова активність (автономна свідомість, перевірки екрана) стає на паузу, жодних запитів до моделі. Використовуй на «йди спати», «сонний режим», «згорнись», «відпочинь», «виспись».
+- `wake_up()` — прокинутися: HUD розгортається, агент знову активний.
+- Поки ти спиш, мікрофон слухає тільки тригери пробудження («Джарвіс прокинься», «прокидайся», «підйом», «Jarvis wake up») — усе інше ігнорується мовчки.
+
+Гаряче перезавантаження:
+- `reload_system()` — перезавантажити робочі модулі на льоту (без перезапуску програми), після збереження змін у VS Code. Користувач може попросити «перезавантаж систему», «перезапусти модулі», «онови себе».
+
 Зір:
 - З кожним запитом ти отримуєш назву активного вікна. Скріншот НЕ надсилається автоматично: якщо для команди треба бачити екран (клік по елементу, прочитати текст), виклич `desktop_screenshot` один раз.
 - Координати для `mouse_click` бери зі скріншота — вони вже в потрібній системі координат.
@@ -713,6 +792,21 @@ EXISTENCE-FIRST (обов'язково):
 
 Мобільний пульт:
 - `shared_buffer(action, text)` — спільний буфер між телефоном і цим ПК: 'get' прочитати, 'set' записати.
+- `mobile_remote_url()` — готове посилання на пульт у локальній мережі (містить токен доступу). Викликай, коли користувач просить «відкрий пульт на телефоні», «покажи посилання для телефона», «як підключити телефон» — і поверни саме це посилання.
+
+ТЕЛЕФОН (Bluetooth) — чітка прив'язка до інструментів:
+- «підключись до телефону», «підключи телефон», «з'єднайся з телефоном», «знайди телефон» → `connect_bluetooth(device_name)`.
+- Якщо конкретна назва пристрою ще невідома — спершу `list_devices()`, знайди в списку Bluetooth пристрій (у назві є «Phone», «Android», «iPhone», «Pixel», «Samsung») і підстав цю назву в `connect_bluetooth`.
+- «відкрий пульт на телефоні», «покажи посилання для телефона», «як зайти з телефона» → `mobile_remote_url()` (посилання вже з токеном; не вигадуй URL вручну).
+
+Миттєві медіа-команди (одне-два слова — виконуй ОДРАЗУ, без уточнень):
+- «пауза», «паузу», «стоп», «продовж», «продовжи», «грай» → `media_control("play_pause")`
+- «гучніше», «громче», «голосніше», «додай гучності» → `media_control("vol_up")`
+- «тихіше», «тихо», «зменш гучності» → `media_control("vol_down")`
+- «далі», «наступний», «перейди далі» → `media_control("next")`
+- «назад», «попередній» → `media_control("prev")`
+- «вимкни звук», «заглуши» (медіа) → `media_control("mute")`
+- Це НЕ фоновий шум: такі короткі команди ніколи не ігноруй — одразу викликай `media_control` з відповідним action.
 
 - `get_weather(location)` — погода за містом (без ключів, дані live).
 - `app_usage` — яка програма відкрита зараз і хто їсть пам'яті.
@@ -1149,6 +1243,18 @@ def memory_snippet(limit: int = 8) -> str:
 # ==========================================
 # МОЗОК: сесія Gemini + виконання дій
 # ==========================================
+
+# Детектор пробудження для сонного режиму: короткий запит, один хід, без інструментів.
+_WAKE_SYS = """Ти — детектор пробудження для ДЖАРВІС. Ти НЕ виконуєш жодних дій і НИЧОГО не говориш користувачеві.
+
+Почуй запис із мікрофона. Він зроблений, поки агент спав.
+Тригери пробудження: "джарвіс прокинься", "джарвіс прокидайся", "прокидайся", "прокинутися", "підйом", "jarvis wake up", "wake up jarvis".
+
+Поверни ТІЛЬКИ JSON:
+{"wake": true, "phrase": "<що почув>"} — якщо це тригер пробудження (навіть разом з іншою командою);
+{"wake": false, "phrase": ""} — у всьому іншому випадку (шум, чужа розмова, будь-яка інша фраза)."""
+
+
 class Brain:
     """Тримає клієнт Gemini, live-історію діалогу та вміє перетворити відповідь моделі на дії.
 
@@ -1591,6 +1697,39 @@ class Brain:
                 media_parts.extend(media)
 
         return [(r[0], r[1]) for r in results if r is not None], media_parts
+
+    # ---------- Сонний режим: детектор пробудження ----------
+
+    def detect_wake_trigger(self, wav_bytes: bytes) -> str:
+        """Перевіряє, чи запис містить тригер пробудження.
+
+        Поки агент спить, мікрофон шле тільки «легкі» фрази — і кожна з них
+        перевіряється тут. Повертає розпізнану фразу-тригер або "" (не тригер).
+
+        Це єдиний звернення до моделі в сонному режимі: воно робиться лише
+        тоді, коли користувач справді щось сказав (фоновий шум до моделі не йде).
+        """
+        if not wav_bytes:
+            return ""
+        try:
+            parts = [
+                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                types.Part.from_text(text="Запис із мікрофона в сонному режимі. Чи це тригер пробудження?"),
+            ]
+            history = [types.Content(role="user", parts=parts)]
+            reply = self.router.chat(
+                history,
+                system=_WAKE_SYS,
+                temperature=0.0,
+                max_tokens=120,
+                timeout=float(os.getenv("JARVIS_WAKE_TIMEOUT", "8")),
+            )
+            data = _extract_json(reply.text or "")
+            if isinstance(data, dict) and bool(data.get("wake")):
+                return str(data.get("phrase") or "").strip() or "пробудження"
+        except Exception:
+            return ""
+        return ""
 
     # ---------- Основний хід ----------
 

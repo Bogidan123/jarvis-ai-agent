@@ -2,6 +2,7 @@ import ast
 import ctypes
 from ctypes import wintypes
 import datetime
+import importlib
 import io
 import math
 import os
@@ -91,6 +92,21 @@ SHOT_W = int(os.getenv("JARVIS_SHOT_W", "1280"))  # максимальна ши�
 SCREEN_CONTEXT = os.getenv("JARVIS_SCREEN_CONTEXT", "0") != "0"  # 1 = надсилати екран з кожним запитом (повільніше)
 CONFIRM_TIMEOUT = float(os.getenv("JARVIS_CONFIRM_TIMEOUT", "120"))  # скільки чекати на підтвердження (сек)
 BROWSER_IDLE_CLOSE = float(os.getenv("JARVIS_BROWSER_IDLE", "150"))  # секунд простою — закриваємо Chromium, щоб не тримати RAM
+AUTO_SLEEP_SEC = float(os.getenv("JARVIS_AUTO_SLEEP", "900"))  # 15 хв тиші — Джарвіс тихо засинає
+# Модулі, які перезавантажуються на льоту (гаряче reload без перезапуску програми).
+RELOADABLE_MODULES = (
+    "brain",
+    "model_router",
+    "browser_pilot",
+    "device_hub",
+    "proactive_daemon",
+    "skill_forge",
+    "task_manager",
+    "memory_engine",
+    "consciousness_loop",
+    "mobile_bridge",
+    "vision_hand",
+)
 _pw: Playwright | None = None
 _browser: Browser | None = None
 _page: Page | None = None
@@ -1028,6 +1044,41 @@ def mute_jarvis(mode: str = "all") -> dict[str, Any]:
 
 
 # ==========================================
+# ГАРЯЧЕ ПЕРЕЗАВАНТАЖЕННЯ МОДУЛІВ (без перезапуску програми)
+# ==========================================
+
+def _refresh_tools_map() -> list[str]:
+    """Поновлює посилання на функції інструментів після reload модулів.
+
+    Після importlib.reload() старі об'єкти функцій лишаються «мертвими»,
+    тож усі інструменти з перезавантажених модулів беремо знову.
+    """
+    updated: list[str] = []
+    for index, fn in enumerate(list(TOOLS_LIST)):
+        module_name = getattr(fn, "__module__", "") or ""
+        if module_name not in RELOADABLE_MODULES:
+            continue
+        module = sys.modules.get(module_name)
+        fresh = getattr(module, getattr(fn, "__name__", ""), None) if module else None
+        if callable(fresh):
+            TOOLS_LIST[index] = fresh
+            TOOLS_MAP[fresh.__name__] = fresh
+            updated.append(fresh.__name__)
+    return updated
+
+
+def reload_system() -> dict[str, Any]:
+    """Перезавантажує робочі модулі на льоту: код оновлюється без перезапуску програми.
+
+    Використовуй після того, як користувач попросив «перезавантаж систему»,
+    «перезапусти модулі», «онови себе» або щойно зберегів зміни у VS Code.
+    """
+    if _app is None:
+        return {"status": "error", "error": "HUD не запущено."}
+    return _app.hot_reload_modules()
+
+
+# ==========================================
 # САМОВДОСКОНАЛЕННЯ (self-modification) — під суворим контролем _protected_core/guard.py
 # ==========================================
 
@@ -1470,6 +1521,9 @@ def _on_proactive_message(text: str, priority: str = "normal") -> None:
             _mobile_bridge.push_log(msg)
         except Exception:
             pass
+    # У сонному режимі не будимо користувача голосом — лише пишемо в журнал.
+    if _app is not None and getattr(_app, "_is_sleeping", False):
+        return
     _speak(msg)
 
 
@@ -1662,6 +1716,7 @@ def _get_mobile_bridge() -> mobile_bridge.MobileBridge | None:
         on_image=_mobile_image,
         on_control=_mobile_control,
         on_buffer=_mobile_buffer,
+        on_security=_mobile_security,
     )
     if not bridge.start():
         _log("СИСТЕМА", "⚠ Мобільний місток не піднявся (порт зайнятий).")
@@ -1669,10 +1724,23 @@ def _get_mobile_bridge() -> mobile_bridge.MobileBridge | None:
     _mobile_bridge = bridge
     _log("СИСТЕМА", f"📱 Мобільний пульт: {bridge.url}")
     try:
-        _log("СИСТЕМА", f"📱 У локальній мережі: {bridge.lan_url}")
+        _log("СИСТЕМА", f"📱 У локальній мережі: {bridge.get_connection_url()}")
     except Exception:
         pass
     return bridge
+
+
+def _mobile_security(message: str) -> None:
+    """Попередження безпеки містка → у HUD."""
+    msg = str(message or "").strip()
+    if not msg:
+        return
+    _log("СИСТЕМА", msg)
+    try:
+        if _app is not None:
+            _app.enqueue_ui(lambda t=msg: _app.append_log("СИСТЕМА", t))
+    except Exception:
+        pass
 
 
 def _mobile_text(text: str) -> None:
@@ -1830,6 +1898,10 @@ TOOLS_LIST = [
     # --- керування власним станом ---
     shutdown_jarvis,
     mute_jarvis,
+    # --- сонний режим і гаряче перезавантаження ---
+    brain.enter_sleep_mode,
+    brain.wake_up,
+    reload_system,
     # --- перевірка «існуюче vs нове» ---
     find_existing_target,
     # --- відео на весь екран ---
@@ -1931,6 +2003,16 @@ class JarvisHUD:
         # Вікно відкритого діалогу: після репліки Джарвіса мікрофон слухає
         # без вимоги казати тригер-слово (див. CONVERSATION_WINDOW_SEC).
         self._conversation_until = 0.0
+        # --- Сонний режим ---
+        self._is_sleeping = False
+        self._sleep_until = 0.0  # 0 = спить, доки розбудить (або таймер)
+        self._sleep_badge: tk.Toplevel | None = None  # міні-віконце 48x48 у кутку
+        self._last_interaction = time.time()  # для авто-сну за 15 хв тиші
+        # --- Гаряче перезавантаження ---
+        self._reload_lock = threading.Lock()
+        self._code_mtimes: dict[str, float] = {}
+        self._brain: Any = None  # живий brain.Brain (перестворюється під час reload)
+        self._brain_kwargs: dict[str, Any] = {}
         self._worker_alive = False
         self._worker_busy = False
         self._warned_no_worker = False
@@ -1938,6 +2020,9 @@ class JarvisHUD:
         # Глобальне посилання потрібне вже тут: інакше ранні повідомлення потоків губляться.
         global _app
         _app = self
+        # Сонний режим: інструменти brain.enter_sleep_mode / brain.wake_up
+        # працюють через ці гачки (мозок не залежить від Tkinter).
+        brain.set_sleep_hooks(enter=self.enter_sleep_mode, wake=self.wake_up)
         self._apply_geometry()
         self._build_ui()
         self.root.update_idletasks()
@@ -1950,6 +2035,8 @@ class JarvisHUD:
         self._start_consciousness()
         self._start_proactive_daemon()
         self._start_mobile_bridge()
+        self._start_code_watcher()
+        self._start_idle_watch()
         self._animate_reactor()
         self._process_ui_queue()
         self.root.bind("<Control-m>", lambda _e: self.toggle_manual_voice())
@@ -2106,8 +2193,10 @@ class JarvisHUD:
         self.expand_btn = self._mk_btn(controls, "▲ ЛОГ", self.toggle_expand)
         self.mem_btn = self._mk_btn(controls, "🧠 ПАМ'ЯТЬ", self.show_memory)
         self.cam_btn = self._mk_btn(controls, "📷 КАМЕРА: ВИМК", self.toggle_camera)
+        self.sleep_btn = self._mk_btn(controls, "💤 СОН", self.toggle_sleep)
+        self.reload_btn = self._mk_btn(controls, "♻️ RELOAD", self.request_hot_reload)
         self.close_btn = self._mk_btn(controls, "✕ ВИХІД", self._on_close, fg=self.RED)
-        for i, btn in enumerate((self.auto_btn, self.handsfree_btn, self.voice_btn, self.tts_btn, self.expand_btn, self.mem_btn, self.cam_btn, self.close_btn)):
+        for i, btn in enumerate((self.auto_btn, self.handsfree_btn, self.voice_btn, self.tts_btn, self.expand_btn, self.mem_btn, self.cam_btn, self.sleep_btn, self.reload_btn, self.close_btn)):
             btn.grid(row=i // 2, column=i % 2, padx=3, pady=3, sticky="nsew")
         for col in range(2):
             controls.grid_columnconfigure(col, weight=1)
@@ -2283,6 +2372,271 @@ class JarvisHUD:
     def toggle_auto_listen(self) -> None:
         self.set_auto_listen_enabled(not self.auto_listen_enabled)
 
+    # ==========================================
+    # СОННИЙ РЕЖИМ (сон + згортання в трей/кутик екрана)
+    # ==========================================
+
+    def toggle_sleep(self) -> None:
+        """Кнопка «СОН»: заснути або прокинутися."""
+        if self._is_sleeping:
+            self.wake_up()
+        else:
+            self.enter_sleep_mode(0)
+
+    def enter_sleep_mode(self, minutes: int = 0) -> dict[str, Any]:
+        """Переводить Джарвіса в сонний режим: HUD ховається, фонова активність на паузі.
+
+        Args:
+            minutes: На скільки хвилин заснути (0 — нехай спить, доки розбудить голосом/кліком).
+        """
+        if self._is_sleeping:
+            return {"status": "ok", "message": "Джарвіс уже спить.", "sleeping": True}
+        self._is_sleeping = True
+        self._sleep_until = (time.time() + max(0, int(minutes)) * 60) if minutes else 0.0
+        brain.set_agent_state(sleeping=True)
+        self.enqueue_ui(self._ui_enter_sleep)
+        _log("СИСТЕМА", "💤 Сонний режим: HUD згорнуто, фонова активність на паузі.")
+        return {
+            "status": "ok",
+            "sleeping": True,
+            "minutes": int(minutes or 0),
+            "message": "Засинаю. Розбуди мене голосом «Джарвіс прокинься» або кліком по значку.",
+        }
+
+    def wake_up(self) -> dict[str, Any]:
+        """Будить Джарвіса: розгортає HUD і повертає активний режим."""
+        if not self._is_sleeping:
+            return {"status": "ok", "message": "Джарвіс не спить.", "sleeping": False}
+        self._is_sleeping = False
+        self._sleep_until = 0.0
+        brain.set_agent_state(sleeping=False)
+        self._last_interaction = time.time()
+        self.enqueue_ui(self._ui_wake)
+        _log("СИСТЕМА", "☀️ Джарвіс прокинувся — HUD розгорнуто.")
+        try:
+            _speak(f"Я тут, {ADDRESS}.")
+        except Exception:
+            pass
+        return {"status": "ok", "sleeping": False, "message": "Прокинувся."}
+
+    def _ui_enter_sleep(self) -> None:
+        """Ховає HUD (Tk-потік) і показує міні-значок у кутку екрана."""
+        self._hide_sleep_badge()
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        try:
+            self.sleep_btn.config(text="☀️ ПРОКИНУТИ", bg=self.GREEN, fg=self.BG)
+        except Exception:
+            pass
+        self._show_sleep_badge()
+
+    def _ui_wake(self) -> None:
+        """Розгортає HUD назад (Tk-потік)."""
+        self._hide_sleep_badge()
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self._apply_geometry()
+        except Exception:
+            pass
+        try:
+            self.sleep_btn.config(text="💤 СОН", bg=self.PANEL, fg=self.CYAN)
+        except Exception:
+            pass
+
+    def _show_sleep_badge(self) -> None:
+        """Міні-віконце 48x48 у правому нижньому кутку: клік — будить Джарвіса.
+
+        Використовується, коли pystray не встановлено: так ніколи не залишаємо
+        користувача без способу розбудити агента.
+        """
+        try:
+            if self._sleep_badge is not None and self._sleep_badge.winfo_exists():
+                return
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.configure(bg=self.PANEL)
+            try:
+                win.attributes("-topmost", True)
+                win.attributes("-alpha", 0.9)
+            except Exception:
+                pass
+            size = int(48 * max(1.0, self.ui_scale / 1.25))
+            x = max(0, self.screen_w - size - 12)
+            y = max(0, self.screen_h - size - 12)
+            win.geometry(f"{size}x{size}+{x}+{y}")
+            label = tk.Label(
+                win, text="💤", font=("Segoe UI Emoji", 16), bg=self.PANEL, fg=self.CYAN, cursor="hand2"
+            )
+            label.pack(fill=tk.BOTH, expand=True)
+            for widget in (win, label):
+                widget.bind("<Button-1>", lambda _e: self.wake_up())
+            self._sleep_badge = win
+        except Exception:
+            self._sleep_badge = None
+
+    def _hide_sleep_badge(self) -> None:
+        """Прибирає міні-віконце сну."""
+        badge = self._sleep_badge
+        self._sleep_badge = None
+        if badge is None:
+            return
+        try:
+            if badge.winfo_exists():
+                badge.destroy()
+        except Exception:
+            pass
+
+    # ==========================================
+    # ГАРЯЧЕ ПЕРЕЗАВАНТАЖЕННЯ МОДУЛІВ
+    # ==========================================
+
+    def request_hot_reload(self) -> dict[str, Any]:
+        """Ставить перезавантаження модулів у чергу робочого потоку (Tk-потік безпечний)."""
+        if self.task_queue is None:
+            return {"status": "error", "error": "Черга задач недоступна."}
+        self.task_queue.put(("hot_reload", None))
+        _log("СИСТЕМА", "♻️ Запит на перезавантаження модулів поставлено в чергу.")
+        return {"status": "ok", "message": "Перезавантажую модулі."}
+
+    def hot_reload_modules(self) -> dict[str, Any]:
+        """Перезавантажує робочі модулі на льоту й перестворює Brain зі старою історією."""
+        with self._reload_lock:
+            reloaded: list[str] = []
+            failed: list[str] = []
+            for name in RELOADABLE_MODULES:
+                module = sys.modules.get(name)
+                if module is None:
+                    continue
+                try:
+                    importlib.reload(module)
+                    reloaded.append(name)
+                except Exception as exc:
+                    failed.append(f"{name}: {type(exc).__name__}: {exc}")
+
+            # Перезавантажені модулі дають нові функції — оновлюємо карту інструментів.
+            try:
+                _refresh_tools_map()
+            except Exception as exc:
+                failed.append(f"tools_map: {exc}")
+
+            # Логгери живуть у модулях: після reload їх треба підключити знову.
+            try:
+                brain.set_logger(_log)
+                brain.set_status_callback(_set_status)
+                jarvis_tools.set_logger(_log)
+            except Exception:
+                pass
+
+            # Стан агента (голос/мікрофон/сон) переносимо в новий модуль мозку.
+            try:
+                state = brain.agent_state()
+                brain.set_agent_state(
+                    voice=state.get("voice", True),
+                    mic=state.get("mic", True),
+                    sleeping=state.get("sleeping", self._is_sleeping),
+                )
+            except Exception:
+                pass
+
+            # Навички, створені через SkillForge, знову стають інструментами.
+            try:
+                _register_dynamic_skills()
+            except Exception:
+                pass
+
+            # Новий Brain — з тією самою історією діалогу.
+            brain_ok = True
+            try:
+                self._rebuild_brain()
+            except Exception as exc:
+                brain_ok = False
+                failed.append(f"brain: {type(exc).__name__}: {exc}")
+
+            _log("СИСТЕМА", "♻️ Модулі оновлено на льоту.")
+            if failed:
+                _log("СИСТЕМА", "⚠ Проблеми під час reload: " + "; ".join(failed[:4]))
+            return {
+                "status": "ok" if brain_ok and not failed else "error",
+                "reloaded": reloaded,
+                "failed": failed,
+                "brain_rebuilt": brain_ok,
+            }
+
+    def _rebuild_brain(self) -> Any:
+        """Створює новий Brain, зберігаючи поточну історію діалогу."""
+        global _brain_ref
+        kwargs = self._brain_kwargs
+        if not kwargs:
+            return None
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        old = self._brain
+        new_brain = brain.Brain(api_key, TOOLS_MAP, **kwargs)
+        if old is not None:
+            try:
+                new_brain.history = old.history
+            except Exception:
+                pass
+        self._brain = new_brain
+        _brain_ref = new_brain
+        return new_brain
+
+    def _start_code_watcher(self) -> None:
+        """Фоновий наглядач за файлами модулів: змінив файл у VS Code — перезавантажуємо."""
+        threading.Thread(target=self._watch_code_changes, daemon=True, name="jarvis-code-watch").start()
+
+    def _watch_code_changes(self) -> None:
+        """Раз на 2 секунди перевіряє mtime модулів і перезавантажує їх після Ctrl+S."""
+        while not self._stop_event.is_set():
+            if self._stop_event.wait(2.0):
+                break
+            changed: list[str] = []
+            for name in RELOADABLE_MODULES:
+                module = sys.modules.get(name)
+                path = getattr(module, "__file__", None)
+                if not path or not path.endswith(".py"):
+                    continue
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    continue
+                previous = self._code_mtimes.get(path)
+                if previous is None:
+                    self._code_mtimes[path] = mtime
+                    continue
+                if mtime > previous:
+                    self._code_mtimes[path] = mtime
+                    changed.append(name)
+            if changed:
+                _log("СИСТЕМА", f"♻️ Виявлено зміни: {', '.join(changed)} — перезавантажую на льоту.")
+                try:
+                    self.request_hot_reload()
+                except Exception:
+                    pass
+
+    def _start_idle_watch(self) -> None:
+        """Наглядач тиші: 15 хв без звернень — Джарвіс тихо засинає."""
+        def loop() -> None:
+            while not self._stop_event.is_set():
+                if self._stop_event.wait(20.0):
+                    break
+                try:
+                    if self._is_sleeping:
+                        # Сон із таймером: минав час — прокидаємось.
+                        if self._sleep_until and time.time() >= self._sleep_until:
+                            self.enqueue_ui(self.wake_up)
+                        continue
+                    idle = time.time() - self._last_interaction
+                    if idle >= AUTO_SLEEP_SEC and not self._conversation_open():
+                        _log("СИСТЕМА", f"💤 {int(idle // 60)} хв тиші — засинаю.")
+                        self.enter_sleep_mode(0)
+                except Exception:
+                    pass
+
+        threading.Thread(target=loop, daemon=True, name="jarvis-idle-watch").start()
+
     def set_auto_listen_enabled(self, enabled: bool) -> None:
         """Вмикає/вимикає автономне прослуховування й синхронізує кнопку АВТО."""
         self.auto_listen_enabled = bool(enabled)
@@ -2445,7 +2799,7 @@ class JarvisHUD:
             return
         self.append_log("СИСТЕМА", f"📱 Мобільний пульт: {bridge.url}")
         try:
-            self.append_log("СИСТЕМА", f"📱 У мережі: {bridge.lan_url}")
+            self.append_log("СИСТЕМА", f"📱 У мережі: {bridge.get_connection_url()}")
         except Exception:
             pass
 
@@ -2459,7 +2813,7 @@ class JarvisHUD:
             brain_provider=lambda: _brain_ref,
             log_tail=lambda: list(self._recent_logs),
             memory_provider=brain.memory_snippet,
-            is_busy=lambda: self._worker_busy or self.speaking,
+            is_busy=lambda: self._worker_busy or self.speaking or self._is_sleeping,
             on_spoke=lambda _text: self._open_conversation_window(),
             stop_event=self._stop_event,
         )
@@ -2524,6 +2878,7 @@ class JarvisHUD:
         text = self.entry.get().strip()
         if not text:
             return
+        self._last_interaction = time.time()
         self.entry.delete(0, tk.END)
         self.append_log("ТИ", text)
         if text.lower() == "/ping":
@@ -2744,6 +3099,16 @@ class JarvisHUD:
         )
         # Живий мозок — для автономної рефлексії (вікно роздумів).
         _brain_ref = agent
+        # Калбейки нового Brain при гарячому перезавантаженні модулів.
+        self._brain = agent
+        self._brain_kwargs = {
+            "exec_tool": exec_tool,
+            "take_media": take_media,
+            "on_reply": on_reply,
+            "on_ignore": on_ignore,
+            "on_finish": on_finish,
+            "is_busy": lambda: self._worker_busy,
+        }
 
         while True:
             # З коротким таймаутом, щоб у простої перевіряти, чи не треба звільнити RAM.
@@ -2758,11 +3123,37 @@ class JarvisHUD:
                 break
             last_activity = time.time()
             kind, payload = item
+            # Мозок міг бути перезавантажений — беремо найсвіжіший екземпляр.
+            agent = self._brain or agent
+
+            if kind == "hot_reload":
+                # Перезавантаження модулів: робимо у робочому потоці, щоб не
+                # чіпати Tk з іншого потоку й не ламати поточний хід.
+                try:
+                    self.hot_reload_modules()
+                except Exception as exc:
+                    _log("СИСТЕМА", f"⚠ Reload не вдався: {exc}")
+                continue
+
             if kind == "ping":
                 _set_status("thinking", "ПІНГ...")
                 agent.ping()
                 _set_status("idle", "СЛУХАЮ АВТОНОМНО" if self.auto_listen_enabled else "СИСТЕМА ГОТОВА")
                 continue
+
+            if self._is_sleeping and kind == "auto_audio":
+                # Сонний режим: слухаємо ТІЛЬКИ тригери пробудження.
+                # Усе інше ігнорується мовчки — без запитів до LLM.
+                trigger = ""
+                try:
+                    trigger = agent.detect_wake_trigger(payload)
+                except Exception:
+                    trigger = ""
+                if not trigger:
+                    continue
+                _log("СИСТЕМА", f"☀️ Тригер пробудження: «{trigger}».")
+                self.wake_up()
+                self._last_interaction = time.time()
 
             _auto_approve_session = False
             audio_engine.stop_speaking()
