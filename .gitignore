@@ -1,0 +1,27 @@
+# Віртуальні середовища та кеш
+.venv/
+.venv-1/
+__pycache__/
+*.pyc
+.claude/
+
+# Секрети та локальна пам'ять користувача
+.env
+.env.*
+*.key
+*.pem
+jarvis_memory.json
+jarvis_reminders.json
+custom_skills.json
+credentials.json
+token.json
+
+# Резервні копії та важкі медіафайли
+_backups/
+_protected_core/
+*.zip
+*.mkv
+*.mp4
+*.avi
+*.torrent
+*.pptx
